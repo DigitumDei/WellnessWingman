@@ -96,6 +96,19 @@ resource "google_firestore_field" "oauth_sessions_ttl" {
   depends_on = [google_firestore_database.default]
 }
 
+resource "google_firestore_field" "oauth_refresh_cache_ttl" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "oauth_refresh_cache"
+  field      = "expires_at"
+
+  ttl_config {}
+
+  index_config {}
+
+  depends_on = [google_firestore_database.default]
+}
+
 # ---------------------------------------------------------------------------
 # Cloud Function (gen2)
 # ---------------------------------------------------------------------------
@@ -105,7 +118,7 @@ data "archive_file" "source" {
   type        = "zip"
   source_dir  = "${path.module}/.."
   output_path = "${path.module}/tmp/source.zip"
-  excludes    = ["infra", ".git", "__pycache__", "*.pyc"]
+  excludes    = ["infra", ".git", "__pycache__", "*.pyc", "test_*.py"]
 }
 
 resource "google_storage_bucket" "source" {
