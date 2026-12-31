@@ -1,5 +1,5 @@
 functions-framework==3.*
 google-cloud-firestore==2.*
 google-cloud-secret-manager==2.*
-cryptography>=41.0,<44.0
+cryptography>=48.0.1,<49.0
 requests>=2.31,<3.0
