@@ -55,6 +55,7 @@ POLAR_TOKEN_URL = "https://auth.polar.com/oauth/token"
 REDIRECT_SCHEME = "wellnesswingman"
 REFRESH_CACHE_COLLECTION = "oauth_refresh_cache"
 REFRESH_CACHE_TTL = timedelta(hours=24)
+REFRESH_CACHE_TIMEOUT_SECONDS = 3.0
 
 
 def _is_expired(expires_at, now: datetime | None = None) -> bool:
@@ -67,28 +68,46 @@ def _is_expired(expires_at, now: datetime | None = None) -> bool:
     return expires_at < current
 
 
-def _read_refresh_cache(doc_ref) -> dict | None:
+def _read_refresh_cache(doc_ref, now: datetime | None = None) -> dict | None:
     """Read and decrypt a cached refresh response if present and unexpired."""
     try:
-        snapshot = doc_ref.get()
+        snapshot = doc_ref.get(retry=None, timeout=REFRESH_CACHE_TIMEOUT_SECONDS)
         if not snapshot.exists:
             return None
         data = snapshot.to_dict() or {}
-        if _is_expired(data.get("expires_at")):
+        current = now if now is not None else datetime.now(timezone.utc)
+        if _is_expired(data.get("expires_at"), current):
             return None
         session_key = bytes.fromhex(_get_secret("polar-oauth-session-key").strip())
         plaintext = crypto.decrypt(
             data["ciphertext"], data["nonce"], data["tag"], session_key
         )
-        return json.loads(plaintext)
+        tokens = json.loads(plaintext)
+        issued_at = data.get("issued_at")
+        if (
+            isinstance(tokens, dict)
+            and isinstance(tokens.get("expires_in"), (int, float))
+            and not isinstance(tokens.get("expires_in"), bool)
+            and issued_at is not None
+        ):
+            if issued_at.tzinfo is None:
+                issued_at = issued_at.replace(tzinfo=timezone.utc)
+            elapsed = max(0.0, (current - issued_at).total_seconds())
+            remaining = max(0, int(tokens["expires_in"] - elapsed))
+            tokens = dict(tokens)
+            tokens["expires_in"] = remaining
+        return tokens
     except Exception as e:
         log.warning("Failed to read refresh cache (%s)", type(e).__name__)
         return None
 
 
-def _write_refresh_cache(doc_ref, tokens: dict) -> None:
+def _write_refresh_cache(doc_ref, tokens: dict, issued_at: datetime | None = None) -> None:
     """Encrypt and store a refresh response in Firestore for idempotent replay."""
     try:
+        now = issued_at if issued_at is not None else datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         session_key = bytes.fromhex(_get_secret("polar-oauth-session-key").strip())
         encrypted = crypto.encrypt(json.dumps(tokens).encode("utf-8"), session_key)
         doc_ref.set(
@@ -96,8 +115,11 @@ def _write_refresh_cache(doc_ref, tokens: dict) -> None:
                 "ciphertext": encrypted["ciphertext"],
                 "nonce": encrypted["nonce"],
                 "tag": encrypted["tag"],
-                "expires_at": datetime.now(timezone.utc) + REFRESH_CACHE_TTL,
-            }
+                "issued_at": now,
+                "expires_at": now + REFRESH_CACHE_TTL,
+            },
+            retry=None,
+            timeout=REFRESH_CACHE_TIMEOUT_SECONDS,
         )
     except Exception as e:
         log.warning("Failed to write refresh cache (%s)", type(e).__name__)

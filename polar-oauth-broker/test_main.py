@@ -82,11 +82,15 @@ class _FakeDocumentRef:
         self._store = store
         self.doc_id = doc_id
         self.fail_on_set = False
+        self.last_get_kwargs = None
+        self.last_set_kwargs = None
 
-    def get(self):
+    def get(self, **kwargs):
+        self.last_get_kwargs = kwargs
         return _FakeSnapshot(self._store.get(self.doc_id))
 
-    def set(self, data: dict):
+    def set(self, data: dict, **kwargs):
+        self.last_set_kwargs = kwargs
         if self.fail_on_set:
             raise RuntimeError("Firestore unavailable")
         self._store[self.doc_id] = dict(data)
@@ -182,6 +186,7 @@ class PolarOAuthBrokerTest(unittest.TestCase):
         self.assertIn("ciphertext", stored)
         self.assertIn("nonce", stored)
         self.assertIn("tag", stored)
+        self.assertIsNotNone(stored["issued_at"].tzinfo)
         self.assertIsNotNone(stored["expires_at"].tzinfo)
         self.assertGreater(stored["expires_at"], datetime.now(timezone.utc) + timedelta(hours=23))
 
@@ -193,7 +198,10 @@ class PolarOAuthBrokerTest(unittest.TestCase):
         payload, status = broker_main._oauth_refresh(_FakeRequest({"refresh_token": "old-refresh"}))
 
         self.assertEqual(status, 200)
-        self.assertEqual(payload, cached)
+        self.assertEqual(payload["access_token"], cached["access_token"])
+        self.assertEqual(payload["refresh_token"], cached["refresh_token"])
+        self.assertLessEqual(payload["expires_in"], cached["expires_in"])
+        self.assertGreaterEqual(payload["expires_in"], cached["expires_in"] - 2)
         broker_main.http_requests.post.assert_not_called()
 
     def test_refresh_expired_cache_entry_calls_polar_and_overwrites_cache(self):
@@ -212,7 +220,11 @@ class PolarOAuthBrokerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload, fresh)
         broker_main.http_requests.post.assert_called_once()
-        self.assertEqual(broker_main._read_refresh_cache(doc_ref), fresh)
+        replayed = broker_main._read_refresh_cache(doc_ref)
+        self.assertEqual(replayed["access_token"], fresh["access_token"])
+        self.assertEqual(replayed["refresh_token"], fresh["refresh_token"])
+        self.assertLessEqual(replayed["expires_in"], fresh["expires_in"])
+        self.assertGreaterEqual(replayed["expires_in"], fresh["expires_in"] - 2)
 
     def test_refresh_concurrent_rotation_race_returns_cached_tokens(self):
         winner_tokens = {"access_token": "winner-access", "refresh_token": "winner-refresh", "expires_in": 43200}
@@ -229,7 +241,10 @@ class PolarOAuthBrokerTest(unittest.TestCase):
 
         sleep_mock.assert_called_once_with(0.25)
         self.assertEqual(status, 200)
-        self.assertEqual(payload, winner_tokens)
+        self.assertEqual(payload["access_token"], winner_tokens["access_token"])
+        self.assertEqual(payload["refresh_token"], winner_tokens["refresh_token"])
+        self.assertLessEqual(payload["expires_in"], winner_tokens["expires_in"])
+        self.assertGreaterEqual(payload["expires_in"], winner_tokens["expires_in"] - 2)
 
     def test_refresh_genuine_invalid_grant_returns_400(self):
         broker_main.http_requests.post.return_value = _FakeHttpResponse(400, text='{"error":"invalid_grant"}')
@@ -251,6 +266,46 @@ class PolarOAuthBrokerTest(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(payload, expected_tokens)
+
+    def test_refresh_replay_adjusts_expires_in_for_elapsed_time(self):
+        issued_at = datetime(2026, 12, 31, 10, 0, 0, tzinfo=timezone.utc)
+        doc_ref = self.db.collection("oauth_refresh_cache").document(self._hash("old-refresh"))
+        tokens = {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 43200}
+        broker_main._write_refresh_cache(doc_ref, tokens, issued_at=issued_at)
+
+        replayed = broker_main._read_refresh_cache(doc_ref, now=issued_at + timedelta(hours=1))
+
+        self.assertEqual(replayed["access_token"], "new-access")
+        self.assertEqual(replayed["refresh_token"], "new-refresh")
+        self.assertEqual(replayed["expires_in"], 39600)
+
+    def test_refresh_replay_clamps_expired_access_token_to_zero(self):
+        issued_at = datetime(2026, 12, 31, 10, 0, 0, tzinfo=timezone.utc)
+        doc_ref = self.db.collection("oauth_refresh_cache").document(self._hash("old-refresh"))
+        tokens = {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 43200}
+        broker_main._write_refresh_cache(doc_ref, tokens, issued_at=issued_at)
+
+        # 13h later: still inside 24h cache TTL, but past the 12h access token lifetime.
+        replayed = broker_main._read_refresh_cache(doc_ref, now=issued_at + timedelta(hours=13))
+
+        self.assertEqual(replayed["refresh_token"], "new-refresh")
+        self.assertEqual(replayed["expires_in"], 0)
+
+    def test_refresh_cache_read_and_write_are_bounded(self):
+        expected_tokens = {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 43200}
+        broker_main.http_requests.post.return_value = _FakeHttpResponse(200, expected_tokens)
+        doc_ref = self.db.collection("oauth_refresh_cache").document(self._hash("old-refresh"))
+
+        payload, status = broker_main._oauth_refresh(_FakeRequest({"refresh_token": "old-refresh"}))
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, expected_tokens)
+        expected_kwargs = {
+            "retry": None,
+            "timeout": broker_main.REFRESH_CACHE_TIMEOUT_SECONDS,
+        }
+        self.assertEqual(doc_ref.last_get_kwargs, expected_kwargs)
+        self.assertEqual(doc_ref.last_set_kwargs, expected_kwargs)
 
 
 if __name__ == "__main__":
