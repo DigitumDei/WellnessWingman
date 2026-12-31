@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import functions_framework
 import requests as http_requests
@@ -117,7 +117,7 @@ def _oauth_callback(request: Request):
             "nonce": encrypted["nonce"],
             "tag": encrypted["tag"],
             "state": state,
-            "expires_at": datetime.utcnow() + timedelta(minutes=10),
+            "expires_at": datetime.now(timezone.utc) + timedelta(minutes=10),
             "redeemed": False,
         }
     )
@@ -146,8 +146,12 @@ def _oauth_redeem(request: Request):
         data = snapshot.to_dict()
         if data.get("redeemed"):
             return None, 410
-        if data.get("expires_at") and data["expires_at"] < datetime.utcnow():
-            return None, 410
+        expires_at = data.get("expires_at")
+        if expires_at is not None:
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at < datetime.now(timezone.utc):
+                return None, 410
         transaction.update(doc_ref, {"redeemed": True})
         return data, 200
 
