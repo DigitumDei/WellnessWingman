@@ -4,3 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+  - package-ecosystem: "pip"
+    directory: "/polar-oauth-broker"
+    schedule:
+      interval: "monthly"
+    groups:
+      polar-oauth-broker:
+        patterns:
+          - "*"
