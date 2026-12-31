@@ -4,9 +4,11 @@ Handles the server-side OAuth token exchange so the Polar client secret
 never touches the mobile device.
 """
 
+import hashlib
 import json
 import logging
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -51,6 +53,54 @@ def _get_secret(secret_id: str) -> str:
 
 POLAR_TOKEN_URL = "https://auth.polar.com/oauth/token"
 REDIRECT_SCHEME = "wellnesswingman"
+REFRESH_CACHE_COLLECTION = "oauth_refresh_cache"
+REFRESH_CACHE_TTL = timedelta(hours=24)
+
+
+def _is_expired(expires_at, now: datetime | None = None) -> bool:
+    """Return True if a Firestore timestamp is earlier than now (UTC-safe)."""
+    if expires_at is None:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    current = now if now is not None else datetime.now(timezone.utc)
+    return expires_at < current
+
+
+def _read_refresh_cache(doc_ref) -> dict | None:
+    """Read and decrypt a cached refresh response if present and unexpired."""
+    try:
+        snapshot = doc_ref.get()
+        if not snapshot.exists:
+            return None
+        data = snapshot.to_dict() or {}
+        if _is_expired(data.get("expires_at")):
+            return None
+        session_key = bytes.fromhex(_get_secret("polar-oauth-session-key").strip())
+        plaintext = crypto.decrypt(
+            data["ciphertext"], data["nonce"], data["tag"], session_key
+        )
+        return json.loads(plaintext)
+    except Exception as e:
+        log.warning("Failed to read refresh cache (%s)", type(e).__name__)
+        return None
+
+
+def _write_refresh_cache(doc_ref, tokens: dict) -> None:
+    """Encrypt and store a refresh response in Firestore for idempotent replay."""
+    try:
+        session_key = bytes.fromhex(_get_secret("polar-oauth-session-key").strip())
+        encrypted = crypto.encrypt(json.dumps(tokens).encode("utf-8"), session_key)
+        doc_ref.set(
+            {
+                "ciphertext": encrypted["ciphertext"],
+                "nonce": encrypted["nonce"],
+                "tag": encrypted["tag"],
+                "expires_at": datetime.now(timezone.utc) + REFRESH_CACHE_TTL,
+            }
+        )
+    except Exception as e:
+        log.warning("Failed to write refresh cache (%s)", type(e).__name__)
 
 
 def _oauth_callback(request: Request):
@@ -146,12 +196,8 @@ def _oauth_redeem(request: Request):
         data = snapshot.to_dict()
         if data.get("redeemed"):
             return None, 410
-        expires_at = data.get("expires_at")
-        if expires_at is not None:
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if expires_at < datetime.now(timezone.utc):
-                return None, 410
+        if _is_expired(data.get("expires_at")):
+            return None, 410
         transaction.update(doc_ref, {"redeemed": True})
         return data, 200
 
@@ -177,10 +223,19 @@ def _oauth_redeem(request: Request):
 
 
 def _oauth_refresh(request: Request):
-    """Stateless proxy: forward refresh_token to Polar, return new tokens."""
+    """Idempotent proxy: forward refresh_token to Polar, cache rotated tokens briefly."""
     body = request.get_json(silent=True)
-    if not body or "refresh_token" not in body:
+    refresh_token = body.get("refresh_token") if isinstance(body, dict) else None
+    if not isinstance(refresh_token, str) or not refresh_token:
         return jsonify({"error": "Missing refresh_token"}), 400
+
+    token_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+    cache_ref = _get_firestore().collection(REFRESH_CACHE_COLLECTION).document(token_hash)
+
+    cached_tokens = _read_refresh_cache(cache_ref)
+    if cached_tokens is not None:
+        log.info("Returning cached refresh response")
+        return jsonify(cached_tokens), 200
 
     client_id = os.environ["POLAR_CLIENT_ID"]
     client_secret = _get_secret("polar-client-secret")
@@ -189,7 +244,7 @@ def _oauth_refresh(request: Request):
         POLAR_TOKEN_URL,
         data={
             "grant_type": "refresh_token",
-            "refresh_token": body["refresh_token"],
+            "refresh_token": refresh_token,
         },
         auth=(client_id, client_secret),
         headers={"Accept": "application/json"},
@@ -197,12 +252,20 @@ def _oauth_refresh(request: Request):
     )
 
     if not token_response.ok:
+        if token_response.status_code in (400, 401):
+            time.sleep(0.25)
+            cached_tokens = _read_refresh_cache(cache_ref)
+            if cached_tokens is not None:
+                log.info("Returning cached refresh response after concurrent rotation")
+                return jsonify(cached_tokens), 200
         return (
             jsonify({"error": "Refresh failed", "detail": token_response.text}),
             token_response.status_code,
         )
 
-    return jsonify(token_response.json()), 200
+    tokens = token_response.json()
+    _write_refresh_cache(cache_ref, tokens)
+    return jsonify(tokens), 200
 
 
 def _asset_links(request: Request):
